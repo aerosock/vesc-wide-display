@@ -88,7 +88,8 @@ void setup() {
     Serial.println("[MODE] Self-Test Simulation Mode Active.");
     Serial.println("       Set SIMULATION_MODE in include/board_config.h to 0 for live Flipsky 75100 UART.");
 #else
-    Serial.println("[MODE] Live Flipsky 75100 VESC UART Mode Active (TX: GPIO 43, RX: GPIO 44).");
+    Serial.printf("[MODE] Live Flipsky 75100 VESC UART1 Mode Active (RX: GPIO %d, TX: GPIO %d, Auto-Polarity).\n",
+                  VESC_UART_RX_PIN, VESC_UART_TX_PIN);
 #endif
 
     Serial.println("[OK] Setup complete. Entering main render loop.");
@@ -167,7 +168,13 @@ void loop() {
         }
     }
 
-    // 2. Update Telemetry or Forward Bridge Traffic
+    // 2. Auto-enter USB bridge if VESC Tool frames arrive over USB CDC, then update telemetry/bridge
+    if (!Vesc.isBridgeActive() && Vesc.checkAutoUsbBridge()) {
+        telemetry.screen = SCREEN_VESC_BRIDGE;
+        Renderer.markScreenDirty();
+        Renderer.invalidateCache();
+    }
+
     if (Vesc.isBridgeActive()) {
         Vesc.updateBridge();
     } else {

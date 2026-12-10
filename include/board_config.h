@@ -71,10 +71,10 @@
 // ==============================================================================
 // VESC UART Interface (Flipsky 75100 V1 Basic)
 // ==============================================================================
-// Onboard PH1.0 4-PIN UART Header:
-// TX (ESP32-S3 TXD) -> GPIO 43  ==> Connects to Flipsky RX
-// RX (ESP32-S3 RXD) -> GPIO 44  ==> Connects to Flipsky TX
-#define VESC_UART_PORT      Serial0
+// Onboard PH1.0 4-PIN UART Header on GPIO 43 / GPIO 44.
+// Uses Serial1 (UART1) to avoid sharing UART0 with ESP-IDF console output;
+// VescHandler auto-detects TX/RX polarity between GPIO 43 and GPIO 44 at runtime.
+#define VESC_UART_PORT      Serial1
 #define VESC_UART_TX_PIN    44
 #define VESC_UART_RX_PIN    43
 #define VESC_UART_BAUDRATE  115200

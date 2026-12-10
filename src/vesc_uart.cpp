@@ -66,16 +66,47 @@ VescHandler::VescHandler()
       _bridge_vesc_to_wifi(0),
       _sync_status(SYNC_IDLE),
       _mcconf_req_ms(0),
-      _sync_ms(0) {
+      _sync_ms(0),
+      _uart_swapped(false),
+      _uart_polarity_locked(false),
+      _last_polarity_flip_ms(0),
+      _bridge_last_req_ms(0),
+      _bridge_last_req_len(0) {
     _wifi_client_ip[0] = '\0';
 }
 
 void VescHandler::begin() {
+#if !defined(LGFX_LINUX_FB) && !defined(SIMULATOR)
+    // Detach any ROM UART0 pin routing on GPIO 43/44 before binding Serial1
+    pinMode(VESC_UART_RX_PIN, INPUT);
+    pinMode(VESC_UART_TX_PIN, INPUT);
+#endif
     VESC_UART_PORT.setRxBufferSize(4096);
     VESC_UART_PORT.setTxBufferSize(4096);
     VESC_UART_PORT.begin(VESC_UART_BAUDRATE, SERIAL_8N1, VESC_UART_RX_PIN, VESC_UART_TX_PIN);
+    _uart_swapped = false;
+    _uart_polarity_locked = false;
+    _last_polarity_flip_ms = millis();
     _sim_last_update_ms = millis();
     _last_poll_ms = millis();
+}
+
+int VescHandler::getActiveRxPin() const {
+    return _uart_swapped ? VESC_UART_TX_PIN : VESC_UART_RX_PIN;
+}
+
+int VescHandler::getActiveTxPin() const {
+    return _uart_swapped ? VESC_UART_RX_PIN : VESC_UART_TX_PIN;
+}
+
+void VescHandler::applyUartPolarity(bool swapped) {
+    _uart_swapped = swapped;
+    int rx = getActiveRxPin();
+    int tx = getActiveTxPin();
+#if !defined(LGFX_LINUX_FB) && !defined(SIMULATOR)
+    VESC_UART_PORT.setPins(rx, tx);
+#endif
+    while (VESC_UART_PORT.available()) VESC_UART_PORT.read();
 }
 
 void VescHandler::setSimThrottle(float pct) {
@@ -299,6 +330,15 @@ void VescHandler::pollRealVesc(DashTelemetry &telemetry) {
         telemetry.vesc_connected = false;
     }
 
+    // Auto-probe alternate TX/RX polarity every 1.5s until a valid VESC frame locks it
+    if (!_uart_polarity_locked && !telemetry.vesc_connected && (now - _last_polarity_flip_ms >= 1500)) {
+        _last_polarity_flip_ms = now;
+        applyUartPolarity(!_uart_swapped);
+        rx_index = 0;
+        Serial.printf("[VESC_UART] No reply; trying alternate polarity RX=GPIO%d, TX=GPIO%d\n",
+                      getActiveRxPin(), getActiveTxPin());
+    }
+
     // Check on-demand MCCONF pull timeout
     if (_sync_status == SYNC_REQUESTED && (now - _mcconf_req_ms > 2500)) {
         _sync_status = SYNC_FAILED;
@@ -309,8 +349,11 @@ void VescHandler::pollRealVesc(DashTelemetry &telemetry) {
     // Diagnostics every 2 seconds
     if (now - last_diag_ms >= 2000) {
         last_diag_ms = now;
-        Serial.printf("[VESC_UART] Link: %s | V_in: %.1fV | Thr(ADC%d): %.1f%% [ADC1: %.2fV (%.1f%%) | ADC2: %.2fV (%.1f%%)]\n",
+        Serial.printf("[VESC_UART] Link: %s (RX:%d TX:%d %s) | V_in: %.1fV | Thr(ADC%d): %.1f%% [ADC1: %.2fV (%.1f%%) | ADC2: %.2fV (%.1f%%)]\n",
                       telemetry.vesc_connected ? "CONNECTED" : "NO_DATA",
+                      getActiveRxPin(),
+                      getActiveTxPin(),
+                      _uart_polarity_locked ? "LOCKED" : "PROBING",
                       telemetry.voltage,
                       Settings.get().throttle_adc_channel + 1,
                       telemetry.throttle_pct,
@@ -358,6 +401,11 @@ bool VescHandler::parseVescPacket(uint8_t *buffer, size_t len, DashTelemetry &te
     }
 
     telemetry.vesc_connected = true;
+    if (!_uart_polarity_locked) {
+        _uart_polarity_locked = true;
+        Serial.printf("[VESC_UART] Polarity LOCKED: RX=GPIO%d, TX=GPIO%d\n",
+                      getActiveRxPin(), getActiveTxPin());
+    }
     uint8_t cmd_id = payload[0];
 
     // 1. Decoded ADC Packet (COMM_GET_DECODED_ADC = 0x20 / 32)
@@ -520,25 +568,96 @@ static WiFiClient _wifi_client;
 // ==============================================================================
 // Transparent USB CDC <-> UART Passthrough Bridge for VESC Tool
 // ==============================================================================
-void VescHandler::enterBridgeMode() {
+void VescHandler::recordBridgeRequest(const uint8_t *buf, size_t len) {
+    if (!_uart_polarity_locked && len > 0 && len <= sizeof(_bridge_last_req_buf)) {
+        memcpy(_bridge_last_req_buf, buf, len);
+        _bridge_last_req_len = len;
+        if (_bridge_last_req_ms == 0) {
+            _bridge_last_req_ms = millis();
+        }
+    }
+}
+
+void VescHandler::maybeFlipBridgePolarity() {
+    if (!_uart_polarity_locked && _bridge_last_req_ms > 0 && _bridge_last_req_len > 0 &&
+        (millis() - _bridge_last_req_ms >= 600)) {
+        applyUartPolarity(!_uart_swapped);
+        VESC_UART_PORT.write(_bridge_last_req_buf, _bridge_last_req_len);
+        _bridge_last_req_ms = millis();
+    }
+}
+
+bool VescHandler::checkAutoUsbBridge() {
+    if (_bridge_active || _wifi_bridge_active) return false;
+
+    static uint8_t usb_rx[128];
+    static size_t usb_idx = 0;
+    static uint32_t usb_last_ms = 0;
+
+    uint32_t now = millis();
+    if (usb_idx > 0 && (now - usb_last_ms > 200)) {
+        usb_idx = 0;
+    }
+
+    while (Serial.available() > 0) {
+        uint8_t b = (uint8_t)Serial.read();
+        usb_last_ms = now;
+
+        if (usb_idx == 0) {
+            if (b == 0x02) {
+                usb_rx[usb_idx++] = b;
+            }
+        } else {
+            if (usb_idx < sizeof(usb_rx)) {
+                usb_rx[usb_idx++] = b;
+            } else {
+                usb_idx = 0;
+                continue;
+            }
+
+            if (usb_idx >= 2) {
+                uint8_t payload_len = usb_rx[1];
+                if (payload_len == 0 || (size_t)(payload_len + 5) > sizeof(usb_rx)) {
+                    usb_idx = 0;
+                    continue;
+                }
+                if (usb_idx == (size_t)(payload_len + 5)) {
+                    uint16_t expected_crc = ((uint16_t)usb_rx[usb_idx - 3] << 8) | usb_rx[usb_idx - 2];
+                    if (usb_rx[usb_idx - 1] == 0x03 && crc16(&usb_rx[2], payload_len) == expected_crc) {
+                        enterBridgeMode(false);
+                        VESC_UART_PORT.write(usb_rx, usb_idx);
+                        _bridge_pc_to_vesc += usb_idx;
+                        recordBridgeRequest(usb_rx, usb_idx);
+                        usb_idx = 0;
+                        return true;
+                    }
+                    usb_idx = 0;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+void VescHandler::enterBridgeMode(bool flush_serial) {
     _bridge_active = true;
     _bridge_pc_to_vesc = 0;
     _bridge_vesc_to_pc = 0;
+    _bridge_last_req_ms = 0;
+    _bridge_last_req_len = 0;
 
-    // Ensure 4KB queues for high-volume configuration bursts (e.g. COMM_SET_MCCONF)
-    Serial.setRxBufferSize(4096);
-    Serial.setTxBufferSize(4096);
-    VESC_UART_PORT.setRxBufferSize(4096);
-    VESC_UART_PORT.setTxBufferSize(4096);
-
-    // Allow in-flight telemetry frames to conclude, then flush both pipelines
+    // Allow in-flight telemetry frames to conclude, then flush UART (and optionally USB)
     delay(30);
-    while (Serial.available()) Serial.read();
+    if (flush_serial) {
+        while (Serial.available()) Serial.read();
+    }
     while (VESC_UART_PORT.available()) VESC_UART_PORT.read();
 }
 
 void VescHandler::exitBridgeMode() {
     _bridge_active = false;
+    _bridge_last_req_ms = 0;
+    _bridge_last_req_len = 0;
     _last_poll_ms = millis();
 }
 
@@ -552,6 +671,7 @@ void VescHandler::updateUsbBridge() {
         if (n > 0) {
             VESC_UART_PORT.write(buf, n);
             _bridge_pc_to_vesc += n;
+            recordBridgeRequest(buf, n);
         } else {
             break;
         }
@@ -562,12 +682,16 @@ void VescHandler::updateUsbBridge() {
         uint8_t buf[512];
         size_t n = VESC_UART_PORT.read(buf, sizeof(buf));
         if (n > 0) {
+            _uart_polarity_locked = true;
+            _bridge_last_req_ms = 0;
             Serial.write(buf, n);
             _bridge_vesc_to_pc += n;
         } else {
             break;
         }
     }
+
+    maybeFlipBridgePolarity();
 }
 
 // ==============================================================================
@@ -579,10 +703,8 @@ void VescHandler::enterWifiBridgeMode() {
     _wifi_client_ip[0] = '\0';
     _bridge_wifi_to_vesc = 0;
     _bridge_vesc_to_wifi = 0;
-
-    // Ensure 4KB UART queues for high-volume configuration bursts
-    VESC_UART_PORT.setRxBufferSize(4096);
-    VESC_UART_PORT.setTxBufferSize(4096);
+    _bridge_last_req_ms = 0;
+    _bridge_last_req_len = 0;
 
     // Allow in-flight telemetry to conclude, then flush buffers
     delay(30);
@@ -596,6 +718,7 @@ void VescHandler::enterWifiBridgeMode() {
     IPAddress subnet(255, 255, 255, 0);
     WiFi.softAPConfig(local_ip, gateway, subnet);
     WiFi.softAP("VESC-DASH-AP");
+    WiFi.setSleep(false);
     _wifi_server.begin(6510);
     _wifi_server.setNoDelay(true);
     Serial.println("[WIFI_BRIDGE] SoftAP started: SSID='VESC-DASH-AP', IP=192.168.4.1, Port=6510");
@@ -606,6 +729,8 @@ void VescHandler::exitWifiBridgeMode() {
     _wifi_bridge_active = false;
     _wifi_client_connected = false;
     _wifi_client_ip[0] = '\0';
+    _bridge_last_req_ms = 0;
+    _bridge_last_req_len = 0;
     _last_poll_ms = millis();
 
 #if !defined(LGFX_LINUX_FB) && !defined(SIMULATOR)
@@ -624,17 +749,18 @@ void VescHandler::updateWifiBridge() {
     if (!_wifi_bridge_active) return;
 
     if (_wifi_server.hasClient()) {
-        if (_wifi_client && _wifi_client.connected()) {
-            WiFiClient rej = _wifi_server.available();
-            rej.stop();
-        } else {
-            _wifi_client = _wifi_server.available();
-            _wifi_client.setNoDelay(true);
-            _wifi_client_connected = true;
-            IPAddress ip = _wifi_client.remoteIP();
-            snprintf(_wifi_client_ip, sizeof(_wifi_client_ip), "%d.%d.%d.%d", ip[0], ip[1], ip[2], ip[3]);
-            Serial.printf("[WIFI_BRIDGE] Client connected: %s\n", _wifi_client_ip);
+        // Always replace any previous (or half-open) TCP client on new connection
+        if (_wifi_client) {
+            _wifi_client.stop();
         }
+        _wifi_client = _wifi_server.available();
+        _wifi_client.setNoDelay(true);
+        while (VESC_UART_PORT.available()) VESC_UART_PORT.read();
+        _bridge_last_req_ms = 0;
+        _wifi_client_connected = true;
+        IPAddress ip = _wifi_client.remoteIP();
+        snprintf(_wifi_client_ip, sizeof(_wifi_client_ip), "%d.%d.%d.%d", ip[0], ip[1], ip[2], ip[3]);
+        Serial.printf("[WIFI_BRIDGE] Client connected: %s\n", _wifi_client_ip);
     }
 
     if (_wifi_client && _wifi_client.connected()) {
@@ -647,22 +773,37 @@ void VescHandler::updateWifiBridge() {
             if (bytes_read > 0) {
                 VESC_UART_PORT.write(buf, bytes_read);
                 _bridge_wifi_to_vesc += bytes_read;
+                recordBridgeRequest(buf, (size_t)bytes_read);
             } else {
                 break;
             }
         }
 
-        // 2. Forward VESC UART -> TCP (bulk read/write loop)
-        while (VESC_UART_PORT.available() > 0) {
+        // 2. Forward VESC UART -> TCP (coalesce UART burst up to 512 bytes)
+        if (VESC_UART_PORT.available() > 0) {
             uint8_t buf[512];
-            size_t n = VESC_UART_PORT.read(buf, sizeof(buf));
+            size_t n = 0;
+            uint32_t idle_start_us = micros();
+            while (n < sizeof(buf)) {
+                if (VESC_UART_PORT.available() > 0) {
+                    buf[n++] = (uint8_t)VESC_UART_PORT.read();
+                    idle_start_us = micros();
+                } else {
+                    if (micros() - idle_start_us >= 300) {
+                        break;
+                    }
+                    delayMicroseconds(30);
+                }
+            }
             if (n > 0) {
+                _uart_polarity_locked = true;
+                _bridge_last_req_ms = 0;
                 _wifi_client.write(buf, n);
                 _bridge_vesc_to_wifi += n;
-            } else {
-                break;
             }
         }
+
+        maybeFlipBridgePolarity();
     } else {
         if (_wifi_client_connected) {
             _wifi_client_connected = false;
